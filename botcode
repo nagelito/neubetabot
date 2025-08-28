@@ -1,0 +1,273 @@
+from __future__ import annotations
+
+import os, json, math, time, pytz, logging, traceback
+import numpy as np
+import pandas as pd
+import yfinance as yf
+import alpaca_trade_api as tradeapi
+from datetime import datetime, timedelta
+from typing import Dict, Any, Tuple, Optional, List
+
+try:
+    import pandas_market_calendars as mcal
+except Exception:
+    mcal = None
+
+# ============ CONFIG ==========
+ALPACA_API_KEY = os.getenv("ALPACA_API_KEY")
+ALPACA_SECRET_KEY = os.getenv("ALPACA_SECRET_KEY")
+ALPACA_BASE_URL = os.getenv("ALPACA_BASE_URL", "https://paper-api.alpaca.markets")
+
+api = tradeapi.REST(ALPACA_API_KEY, ALPACA_SECRET_KEY, ALPACA_BASE_URL, api_version='v2')
+
+SYMBOLS = ['AAPL','MSFT','GOOGL','NVDA','VOO','QQQ','VTI','SPY','EEM','XLK','XLF']
+ACCOUNT_RISK_PCT = 0.01
+MAX_POSITION_PCT = 0.10
+ATR_K = 2.0
+TP_M = 3.0
+USE_TRAILING_STOP = True
+ATR_TRAIL_K = 2.0
+
+HISTORY_BARS = 300
+EMA_FAST, EMA_SLOW = 20, 50
+ADX_N, RSI_N, ATR_N, VOL_Z_N = 14,14,14,20
+
+STATE_FILE = "state_v3.json"
+
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
+
+TZ_NY = pytz.timezone("America/New_York")
+
+# =============================
+# LOGGING
+# =============================
+logging.basicConfig(filename='bot_v3.log', level=logging.INFO,
+    format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger("betabot_v3")
+_error_counter = 0
+
+
+def log(msg: str):
+    print(msg)
+    logger.info(msg)
+
+def log_exception(context: str, ex: Exception):
+    global _error_counter
+    _error_counter += 1
+    stack = traceback.format_exc()
+    logger.error(f"{context} | {ex}\n{stack}")
+    if _error_counter >= 3:
+        send_telegram_message(f"⚠️ Fehler x{_error_counter}: {context}\n{ex}")
+
+# =============================
+# TELEGRAM
+# =============================
+import requests
+
+def send_telegram_message(text: str):
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        return
+    try:
+        url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+        requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": text})
+    except Exception as e:
+        log_exception("Telegram send", e)
+
+# =============================
+# STATE
+# =============================
+open_positions: Dict[str, Dict[str,float]] = {}
+open_meta: Dict[str, Any] = {"last_daily_report_date": ""}
+
+def load_state():
+    global open_positions, open_meta
+    try:
+        positions = api.list_positions()
+        tmp={}
+        for p in positions:
+            tmp[p.symbol] = {"avg_price": float(p.avg_entry_price), "qty": float(p.qty)}
+        open_positions=tmp
+    except Exception as e:
+        log_exception("load positions", e)
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE,"r") as f:
+                data=json.load(f)
+            if isinstance(data,dict):
+                open_meta=data.get("meta",open_meta)
+                if not open_positions and "positions" in data:
+                    open_positions=data["positions"]
+        except Exception as e:
+            log_exception("load state file", e)
+
+def save_state():
+    try:
+        with open(STATE_FILE,"w") as f:
+            json.dump({"positions":open_positions,"meta":open_meta},f)
+    except Exception as e:
+        log_exception("save state", e)
+
+# =============================
+# INDICATORS
+# =============================
+def get_history(symbol: str, bars: int=HISTORY_BARS)->Optional[pd.DataFrame]:
+    try:
+        df=yf.download(symbol,period="5y",interval="1d",auto_adjust=False,progress=False)
+        if df is None or df.empty: return None
+        df.rename(columns=str.lower,inplace=True); df.dropna(inplace=True)
+        return df
+    except Exception as e:
+        log_exception(f"get_history {symbol}",e); return None
+
+def add_indicators(df: pd.DataFrame)->pd.DataFrame:
+    d=df.copy()
+    d['ema_fast']=d['close'].ewm(span=EMA_FAST).mean()
+    d['ema_slow']=d['close'].ewm(span=EMA_SLOW).mean()
+    delta=d['close'].diff()
+    gain=delta.clip(lower=0).rolling(RSI_N).mean()
+    loss=(-delta.clip(upper=0)).rolling(RSI_N).mean()
+    rs=gain/(loss.replace(0,np.nan))
+    d['rsi']=100-(100/(1+rs))
+    high,low,close=d['high'],d['low'],d['close']
+    tr=np.maximum.reduce([high-low,(high-close.shift(1)).abs(),(low-close.shift(1)).abs()])
+    d['atr']=tr.rolling(ATR_N).mean()
+    up=high.diff();down=-low.diff()
+    plus_dm=np.where((up>down)&(up>0),up,0.0)
+    minus_dm=np.where((down>up)&(down>0),down,0.0)
+    plus_di=100*pd.Series(plus_dm,index=d.index).rolling(ADX_N).sum()/d['atr'].rolling(ADX_N).sum()
+    minus_di=100*pd.Series(minus_dm,index=d.index).rolling(ADX_N).sum()/d['atr'].rolling(ADX_N).sum()
+    dx=(100*(plus_di-minus_di).abs()/(plus_di+minus_di)).replace([np.inf,-np.inf],np.nan)
+    d['adx']=dx.rolling(ADX_N).mean()
+    vol=d['volume']; vol_mean=vol.rolling(VOL_Z_N).mean(); vol_std=vol.rolling(VOL_Z_N).std(ddof=0)
+    d['vol_z']=(vol-vol_mean)/(vol_std.replace(0,np.nan))
+    return d
+
+# =============================
+# SIGNAL
+# =============================
+def generate_signal(d: pd.DataFrame)->Tuple[str,Dict[str,bool]]:
+    last=d.iloc[-1]
+    conds={
+        "ema_trend":last['ema_fast']>last['ema_slow'],
+        "price_above_fast":last['close']>last['ema_fast'],
+        "adx_strong":last['adx']>25,
+        "rsi_ok":last['rsi']>55,
+        "vol_confirm":last['vol_z']>1,
+        "atr_ok":last['atr']>0
+    }
+    if all(conds.values()): return "buy", conds
+    if (last['close']<last['ema_slow']) or (last['rsi']<45): return "sell", conds
+    return "hold", conds
+
+# =============================
+# RISK & ORDERS (Live, wie v3.2)
+# =============================
+def get_account_balance()->float:
+    try:
+        acc=api.get_account(); return float(acc.cash)
+    except Exception as e:
+        log_exception("account", e); return 0.0
+
+def size_by_risk(balance:float,price:float,atr:float)->int:
+    if atr is None or np.isnan(atr) or atr<=0 or price<=0: return 0
+    qty_risk=int((balance*ACCOUNT_RISK_PCT)/(ATR_K*atr))
+    qty_cap=int((balance*MAX_POSITION_PCT)/price)
+    return max(0,min(qty_risk,qty_cap))
+
+# =============================
+# PORTFOLIO BACKTEST
+# =============================
+def portfolio_backtest(symbols:List[str], start:str="2018-01-01", end:str="2023-12-31",
+                       initial_cash:float=10000.0, fee_bps:float=3.0,
+                       slippage_bps:float=2.0)->Dict[str,Any]:
+    data={}
+    for s in symbols:
+        df=yf.download(s,start=start,end=end,interval="1d",auto_adjust=False,progress=False)
+        if df is None or df.empty: continue
+        df.rename(columns=str.lower,inplace=True)
+        df=add_indicators(df).dropna()
+        data[s]=df
+    if not data: return {"error":"no data"}
+
+    dates=sorted(set().union(*[df.index for df in data.values()]))
+    cash=initial_cash; equity_curve=[]; positions={}; trades=[]
+    fee=(fee_bps+slippage_bps)/10000.0
+
+    for dt in dates:
+        # update open positions
+        total_value=cash
+        to_close=[]
+        for sym,pos in positions.items():
+            if dt in data[sym].index:
+                price=float(data[sym].loc[dt,'close'])
+                total_value+=pos['qty']*price
+                # check stop/trailing
+                if price<pos['stop']:
+                    exit_p=price*(1-fee)
+                    pnl=(exit_p-pos['entry'])*pos['qty']
+                    cash+=exit_p*pos['qty']
+                    trades.append(pnl); to_close.append(sym)
+        for sym in to_close: positions.pop(sym,None)
+
+        # check new signals
+        for sym,df in data.items():
+            if dt not in df.index: continue
+            row=df.loc[dt]
+            action,_=generate_signal(df.loc[:dt])
+            if action=="buy" and sym not in positions:
+                atr=row['atr']; price=row['close']
+                risk=(ATR_K*atr)
+                if risk<=0: continue
+                qty=int((cash*ACCOUNT_RISK_PCT)/risk)
+                cap=int((cash*MAX_POSITION_PCT)/price)
+                qty=min(qty,cap)
+                if qty<=0: continue
+                entry=price*(1+fee)
+                stop=entry-ATR_K*atr
+                cash-=entry*qty
+                positions[sym]={'entry':entry,'qty':qty,'stop':stop}
+            if action=="sell" and sym in positions:
+                pos=positions.pop(sym)
+                price=row['close']*(1-fee)
+                pnl=(price-pos['entry'])*pos['qty']
+                cash+=price*pos['qty']
+                trades.append(pnl)
+
+        total_value=cash+sum(pos['qty']*(data[sym].loc[dt,'close'] if dt in data[sym].index else 0)
+                             for sym,pos in positions.items())
+        equity_curve.append((dt,total_value))
+
+    eq=pd.Series([v for _,v in equity_curve],[d for d,_ in equity_curve])
+    returns=eq.pct_change().dropna()
+    cagr=(eq.iloc[-1]/eq.iloc[0])**(252/len(eq))-1
+    mdd=(eq/eq.cummax()-1).min()
+    sharpe=np.sqrt(252)*returns.mean()/returns.std()
+    wins=[t for t in trades if t>0]; losses=[t for t in trades if t<=0]
+    pf=(sum(wins)/abs(sum(losses))) if losses else float('inf')
+
+    return {"final_value":eq.iloc[-1],"CAGR":cagr,"MDD":mdd,"Sharpe":sharpe,
+            "trades":len(trades),"profit_factor":pf,"equity_curve":eq}
+
+# =============================
+# MAIN LOOP (wie v3.2)
+# =============================
+RUN_TIMES_NY=[(10,40),(12,0),(15,0),(16,0)]
+
+def should_run_now()->bool:
+    now=datetime.now(TZ_NY); hm=(now.hour,now.minute)
+    return hm in RUN_TIMES_NY
+
+if __name__=="__main__":
+    load_state(); send_telegram_message("✅ Betabot v3.3 gestartet")
+    while True:
+        try:
+            if should_run_now():
+                for sym in SYMBOLS: analyze_and_trade(sym)
+                time.sleep(60)
+            else:
+                time.sleep(60)
+        except KeyboardInterrupt:
+            break
+        except Exception as e:
+            log_exception("main loop", e); time.sleep(60)
